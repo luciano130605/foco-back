@@ -1,0 +1,24 @@
+# Render: Blueprint del back de Foco (plan gratis).
+# Render genera JWT_SECRET; DATABASE_URL se pega a mano (Postgres de Northflank, esquema "foco").
+services:
+  - type: web
+    name: foco-back
+    runtime: docker
+    plan: free
+    region: oregon
+    branch: main
+    healthCheckPath: /health
+    autoDeploy: true
+    domains:
+      - api.foco.lucianodelapena.com
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: PGSSL
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://foco.lucianodelapena.com

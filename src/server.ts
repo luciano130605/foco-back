@@ -1,0 +1,182 @@
+import cors from '@fastify/cors'
+import jwt from '@fastify/jwt'
+import rateLimit from '@fastify/rate-limit'
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { checkPassword, hashPassword } from './auth.js'
+import {
+  BodyWeight,
+  Exercise,
+  Login,
+  ProfileUpdate,
+  Register,
+  Routine,
+  Settings,
+  WorkoutSession,
+} from './schemas.js'
+import type { Profile, Store } from './store.js'
+
+export interface Config {
+  jwtSecret: string
+  origins: (string | RegExp)[]
+  /** Duración del token. La app lo renueva sola mientras se usa. */
+  tokenTtl?: string
+}
+
+declare module '@fastify/jwt' {
+  interface FastifyJWT {
+    payload: { sub: string }
+    user: { sub: string }
+  }
+}
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+function parse<T extends z.ZodType>(schema: T, data: unknown): z.infer<T> {
+  const r = schema.safeParse(data)
+  if (!r.success) throw new HttpError(400, r.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '))
+  return r.data
+}
+
+const IdParam = z.object({ id: z.string().min(1).max(80) })
+const DateParam = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })
+
+export async function buildServer(store: Store, cfg: Config) {
+  const app = Fastify({ logger: process.env.NODE_ENV === 'production', bodyLimit: 1_000_000, trustProxy: true })
+
+  await app.register(cors, { origin: cfg.origins, methods: ['GET', 'PUT', 'POST', 'DELETE'] })
+  await app.register(jwt, { secret: cfg.jwtSecret, sign: { expiresIn: cfg.tokenTtl ?? '60d' } })
+  await app.register(rateLimit, { global: false })
+
+  app.setErrorHandler((err: Error, _req, reply) => {
+    if (err instanceof HttpError) return reply.status(err.status).send({ error: err.message })
+    const status = (err as { statusCode?: number }).statusCode
+    if (status && status < 500) return reply.status(status).send({ error: err.message })
+    app.log.error(err)
+    return reply.status(500).send({ error: 'Error del servidor' })
+  })
+
+  const auth = async (req: FastifyRequest) => {
+    try {
+      await req.jwtVerify()
+    } catch {
+      throw new HttpError(401, 'Sesión vencida. Entrá de nuevo.')
+    }
+    const user = await store.userById(req.user.sub)
+    if (!user) throw new HttpError(401, 'La cuenta ya no existe.')
+    return user
+  }
+  const session = (reply: FastifyReply, id: string, email: string, profile: Profile) => ({
+    token: reply.server.jwt.sign({ sub: id }),
+    user: { id, email },
+    profile,
+  })
+
+  app.get('/health', async () => {
+    await store.ping()
+    return { ok: true }
+  })
+
+  const authLimit = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }
+
+  app.post('/auth/register', authLimit, async (req, reply) => {
+    const body = parse(Register, req.body)
+    const { salt, passHash } = await hashPassword(body.password)
+    const id = randomUUID()
+    const profile: Profile = { id, name: body.name, email: body.email, heightCm: 0, age: 0, createdAt: new Date().toISOString() }
+    if (!(await store.createUser({ id, email: body.email, salt, passHash, profile })))
+      throw new HttpError(409, 'Ya hay una cuenta con ese email.')
+    return reply.status(201).send(session(reply, id, body.email, profile))
+  })
+
+  app.post('/auth/login', authLimit, async (req, reply) => {
+    const body = parse(Login, req.body)
+    const user = await store.userByEmail(body.email)
+    // Siempre calculamos el hash, exista o no el usuario, para no revelar qué emails hay.
+    const ok = await checkPassword(body.password, user?.salt ?? '00', user?.passHash ?? 'scrypt:00')
+    if (!user || !ok) throw new HttpError(401, 'Email o contraseña incorrectos.')
+    return session(reply, user.id, user.email, user.profile)
+  })
+
+  /** Token nuevo mientras la app se use (así no vence nunca a alguien activo). */
+  app.post('/auth/refresh', async (req, reply) => {
+    const user = await auth(req)
+    return session(reply, user.id, user.email, user.profile)
+  })
+
+  app.get('/me/snapshot', async (req) => {
+    const user = await auth(req)
+    return store.snapshot(user.id)
+  })
+
+  app.put('/me/profile', async (req) => {
+    const user = await auth(req)
+    const p = parse(ProfileUpdate, req.body)
+    // id, email y fecha de alta los pone el servidor.
+    const profile = { ...user.profile, ...p }
+    await store.putProfile(user.id, profile)
+    return profile
+  })
+
+  app.put('/me/routine', async (req) => {
+    const user = await auth(req)
+    await store.putRoutine(user.id, parse(Routine, req.body))
+    return { ok: true }
+  })
+
+  app.put('/me/settings', async (req) => {
+    const user = await auth(req)
+    await store.putSettings(user.id, parse(Settings, req.body))
+    return { ok: true }
+  })
+
+  app.put('/me/exercises/:id', async (req) => {
+    const user = await auth(req)
+    const { id } = parse(IdParam, req.params)
+    const e = parse(Exercise, req.body)
+    if (e.id !== id) throw new HttpError(400, 'El id no coincide.')
+    await store.putExercise(user.id, e)
+    return { ok: true }
+  })
+
+  app.put('/me/sessions/:id', async (req) => {
+    const user = await auth(req)
+    const { id } = parse(IdParam, req.params)
+    const s = parse(WorkoutSession, req.body)
+    if (s.id !== id) throw new HttpError(400, 'El id no coincide.')
+    await store.putSession(user.id, s)
+    return { ok: true }
+  })
+
+  app.delete('/me/sessions/:id', async (req) => {
+    const user = await auth(req)
+    const { id } = parse(IdParam, req.params)
+    await store.deleteSession(user.id, id)
+    return { ok: true }
+  })
+
+  app.put('/me/bodyweight/:date', async (req) => {
+    const user = await auth(req)
+    const { date } = parse(DateParam, req.params)
+    const { kg } = parse(BodyWeight, req.body)
+    await store.putBodyweight(user.id, date, kg)
+    return { ok: true }
+  })
+
+  /** Borra la cuenta y todos sus datos. */
+  app.delete('/me', async (req) => {
+    const user = await auth(req)
+    await store.deleteUser(user.id)
+    return { ok: true }
+  })
+
+  return app
+}
