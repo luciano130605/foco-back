@@ -1,5 +1,5 @@
 # Render: Blueprint del back de Foco (plan gratis).
-# Render genera JWT_SECRET; DATABASE_URL se pega a mano (Postgres de Northflank, esquema "foco").
+# Render genera JWT_SECRET; MONGODB_URI se pega a mano (MongoDB Atlas, base "foco").
 services:
   - type: web
     name: foco-back
@@ -14,10 +14,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: DATABASE_URL
+      - key: MONGODB_URI
         sync: false
-      - key: PGSSL
-        value: "true"
       - key: JWT_SECRET
         generateValue: true
       - key: CORS_ORIGINS

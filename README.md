@@ -3,23 +3,22 @@
 API de [Foco](https://foco.lucianodelapena.com): cuentas, rutina, entrenos, peso corporal, ajustes y
 ejercicios propios. La lista de ejercicios no está acá: la app la baja de wger.de.
 
-**Fastify 5 · Zod · JWT · Postgres (esquema `foco`) · TypeScript**
+**Fastify 5 · Zod · JWT · MongoDB · TypeScript**
 
 ## Correrlo
 
 ```bash
 npm install
-npm run dev          # sin DATABASE_URL guarda en memoria
+npm run dev          # sin MONGODB_URI guarda en memoria
 npm test             # tests de la API (memoria)
-TEST_DATABASE_URL=postgres://… npm test   # además prueba contra Postgres real
+TEST_MONGODB_URI=mongodb://… npm test   # además prueba contra MongoDB real
 ```
 
 ## Variables
 
 | Variable | Para qué |
 | --- | --- |
-| `DATABASE_URL` | Postgres. Crea solo el esquema `foco` y sus tablas al arrancar. |
-| `PGSSL` | `true` si la base pide TLS (Northflank). |
+| `MONGODB_URI` | MongoDB Atlas. Usa la base `foco` (o la que diga la URL) y crea los índices al arrancar. Obligatoria en producción. |
 | `JWT_SECRET` | Firma de los tokens. |
 | `CORS_ORIGINS` | Webs que pueden llamar a la API, separadas por coma. |
 
@@ -54,5 +53,5 @@ Todo se borra en cascada con el usuario.
 
 ## Deploy
 
-Render (Docker, plan gratis) con `render.yaml`. `JWT_SECRET` lo genera Render; `DATABASE_URL`
-se pega a mano.
+Render (Docker, plan gratis) con `render.yaml`. `JWT_SECRET` lo genera Render; `MONGODB_URI`
+se pega a mano. Colecciones: `users` (perfil, rutina y ajustes), `exercises`, `sessions` y `bodyweight`.

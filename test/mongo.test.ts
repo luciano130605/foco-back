@@ -1,16 +1,16 @@
 /**
- * Mismos chequeos contra Postgres real. Corre solo si hay TEST_DATABASE_URL:
- *   TEST_DATABASE_URL=postgres://user:pass@localhost:5432/db npm test
+ * Mismos chequeos contra MongoDB real. Corre solo si hay TEST_MONGODB_URI:
+ *   TEST_MONGODB_URI=mongodb://localhost:27017/foco-test npm test
  */
 import { describe, expect, it } from 'vitest'
-import { PgStore } from '../src/store.js'
+import { MongoStore } from '../src/store.js'
 
-const url = process.env.TEST_DATABASE_URL
+const url = process.env.TEST_MONGODB_URI
 
-describe.skipIf(!url)('PgStore', () => {
-  it('crea el esquema, guarda y devuelve el snapshot', async () => {
-    const store = await PgStore.connect(url!)
-    await PgStore.connect(url!) // dos veces: el esquema no se rompe
+describe.skipIf(!url)('MongoStore', () => {
+  it('crea los índices, guarda y devuelve el snapshot', async () => {
+    const store = await MongoStore.connect(url!)
+    await (await MongoStore.connect(url!)).close() // dos veces: los índices no se rompen
     const id = crypto.randomUUID()
     const email = `${id}@test.com`
     const profile = { id, name: 'Lu', email, heightCm: 180, age: 21, createdAt: '2026-12-10T00:00:00Z' }

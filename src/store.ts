@@ -1,9 +1,9 @@
 /**
  * Dónde se guardan los datos.
- * - PgStore: producción. Todo vive en el esquema "foco" (la base es compartida con otros proyectos).
+ * - MongoStore: producción (MongoDB Atlas, base "foco").
  * - MemoryStore: tests y desarrollo local sin base.
  */
-import pg from 'pg'
+import { MongoClient, type Collection, type Db } from 'mongodb'
 import type { ExerciseT, RoutineT, SessionT, SettingsT } from './schemas.js'
 
 export interface Profile {
@@ -113,7 +113,7 @@ export class MemoryStore implements Store {
     this.get(userId)?.sessions.delete(id)
   }
   async putBodyweight(userId: string, date: string, kg: number) {
-    this.get(userId)?.bodyweight.set(date, kg)
+    this.get(userId)?.bodyweight.set(date, Math.round(kg * 10) / 10)
   }
   async deleteUser(userId: string) {
     this.users.delete(userId)
@@ -122,138 +122,140 @@ export class MemoryStore implements Store {
   async close() {}
 }
 
-const SCHEMA = `
-  create schema if not exists foco;
-  create table if not exists foco.users (
-    id         uuid primary key,
-    email      text not null unique,
-    salt       text not null,
-    pass_hash  text not null,
-    profile    jsonb not null,
-    routine    jsonb,
-    settings   jsonb,
-    created_at timestamptz not null default now(),
-    updated_at timestamptz not null default now()
-  );
-  create table if not exists foco.exercises (
-    user_id uuid not null references foco.users(id) on delete cascade,
-    id      text not null,
-    data    jsonb not null,
-    primary key (user_id, id)
-  );
-  create table if not exists foco.sessions (
-    user_id    uuid not null references foco.users(id) on delete cascade,
-    id         uuid not null,
-    started_at text not null,
-    data       jsonb not null,
-    updated_at timestamptz not null default now(),
-    primary key (user_id, id)
-  );
-  create table if not exists foco.bodyweight (
-    user_id uuid not null references foco.users(id) on delete cascade,
-    date    date not null,
-    kg      numeric(5, 1) not null,
-    primary key (user_id, date)
-  );
-`
+const round1 = (kg: number) => Math.round(kg * 10) / 10
 
-type UserRow = { id: string; email: string; salt: string; pass_hash: string; profile: Profile }
-const toUser = (r: UserRow | undefined): User | null =>
-  r ? { id: r.id, email: r.email, salt: r.salt, passHash: r.pass_hash, profile: r.profile } : null
+type UserDoc = {
+  _id: string
+  email: string
+  salt: string
+  passHash: string
+  profile: Profile
+  routine: RoutineT | null
+  settings: SettingsT | null
+  createdAt: Date
+  updatedAt: Date
+}
+type ExerciseDoc = { userId: string; id: string; data: ExerciseT }
+type SessionDoc = { userId: string; id: string; startedAt: string; data: SessionT }
+type BodyweightDoc = { userId: string; date: string; kg: number }
 
-export class PgStore implements Store {
-  private constructor(private pool: pg.Pool) {}
+const toUser = (d: UserDoc | null): User | null =>
+  d ? { id: d._id, email: d.email, salt: d.salt, passHash: d.passHash, profile: d.profile } : null
 
-  static async connect(url: string) {
-    // TLS si la URL lo pide (sslmode=…) o PGSSL=true. La base gestionada usa certificado propio.
-    const wantsTls = /[?&]sslmode=(require|verify-ca|verify-full|prefer)/.test(url) || process.env.PGSSL === 'true'
-    const clean = url.replace(/([?&])sslmode=[^&]*&?/, '$1').replace(/[?&]$/, '')
-    const pool = new pg.Pool({ connectionString: clean, ssl: wantsTls ? { rejectUnauthorized: false } : undefined, max: 5 })
-    await pool.query(SCHEMA)
-    return new PgStore(pool)
+/** Errores de clave duplicada de Mongo (email ya usado). */
+const isDuplicate = (e: unknown) => typeof e === 'object' && e !== null && (e as { code?: number }).code === 11000
+
+export class MongoStore implements Store {
+  private users: Collection<UserDoc>
+  private exercises: Collection<ExerciseDoc>
+  private sessions: Collection<SessionDoc>
+  private bodyweight: Collection<BodyweightDoc>
+
+  private constructor(
+    private client: MongoClient,
+    db: Db,
+  ) {
+    this.users = db.collection<UserDoc>('users')
+    this.exercises = db.collection<ExerciseDoc>('exercises')
+    this.sessions = db.collection<SessionDoc>('sessions')
+    this.bodyweight = db.collection<BodyweightDoc>('bodyweight')
+  }
+
+  /** Conecta y crea los índices (se puede llamar varias veces). La base sale de la URL o es "foco". */
+  static async connect(url: string, dbName?: string) {
+    const client = new MongoClient(url, { maxPoolSize: 5, serverSelectionTimeoutMS: 10_000 })
+    await client.connect()
+    const db = client.db(dbName ?? (new URL(url.replace(/^mongodb(\+srv)?:/, 'http:')).pathname.slice(1) || 'foco'))
+    const store = new MongoStore(client, db)
+    await Promise.all([
+      store.users.createIndex({ email: 1 }, { unique: true }),
+      store.exercises.createIndex({ userId: 1, id: 1 }, { unique: true }),
+      store.sessions.createIndex({ userId: 1, id: 1 }, { unique: true }),
+      store.sessions.createIndex({ userId: 1, startedAt: 1 }),
+      store.bodyweight.createIndex({ userId: 1, date: 1 }, { unique: true }),
+    ])
+    return store
   }
 
   async createUser(u: User) {
-    const r = await this.pool.query(
-      `insert into foco.users (id, email, salt, pass_hash, profile) values ($1, $2, $3, $4, $5)
-       on conflict (email) do nothing`,
-      [u.id, u.email, u.salt, u.passHash, u.profile],
-    )
-    return r.rowCount === 1
-  }
-  async userByEmail(email: string) {
-    return toUser((await this.pool.query<UserRow>('select id, email, salt, pass_hash, profile from foco.users where email = $1', [email])).rows[0])
-  }
-  async userById(id: string) {
-    return toUser((await this.pool.query<UserRow>('select id, email, salt, pass_hash, profile from foco.users where id = $1', [id])).rows[0])
-  }
-  async snapshot(userId: string) {
-    const [u, ex, se, bw] = await Promise.all([
-      this.pool.query<{ profile: Profile; routine: RoutineT | null; settings: SettingsT | null }>(
-        'select profile, routine, settings from foco.users where id = $1',
-        [userId],
-      ),
-      this.pool.query<{ data: ExerciseT }>('select data from foco.exercises where user_id = $1', [userId]),
-      this.pool.query<{ data: SessionT }>('select data from foco.sessions where user_id = $1 order by started_at', [userId]),
-      this.pool.query<{ date: string; kg: string }>(
-        `select to_char(date, 'YYYY-MM-DD') as date, kg from foco.bodyweight where user_id = $1 order by date`,
-        [userId],
-      ),
-    ])
-    const row = u.rows[0]
-    if (!row) return null
-    return {
-      profile: row.profile,
-      routine: row.routine,
-      settings: row.settings,
-      exercises: ex.rows.map((r) => r.data),
-      sessions: se.rows.map((r) => r.data),
-      bodyweight: bw.rows.map((r) => ({ date: r.date, kg: Number(r.kg) })),
+    const now = new Date()
+    try {
+      await this.users.insertOne({
+        _id: u.id,
+        email: u.email,
+        salt: u.salt,
+        passHash: u.passHash,
+        profile: u.profile,
+        routine: null,
+        settings: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return true
+    } catch (e) {
+      if (isDuplicate(e)) return false
+      throw e
     }
   }
-  private async setColumn(userId: string, col: 'profile' | 'routine' | 'settings', value: unknown) {
-    await this.pool.query(`update foco.users set ${col} = $2, updated_at = now() where id = $1`, [userId, value])
+  async userByEmail(email: string) {
+    return toUser(await this.users.findOne({ email }))
   }
-  putProfile(userId: string, p: Profile) {
-    return this.setColumn(userId, 'profile', p)
+  async userById(id: string) {
+    return toUser(await this.users.findOne({ _id: id }))
   }
-  putRoutine(userId: string, r: RoutineT) {
-    return this.setColumn(userId, 'routine', r)
+  async snapshot(userId: string): Promise<Snapshot | null> {
+    const u = await this.users.findOne({ _id: userId })
+    if (!u) return null
+    const [exercises, sessions, bodyweight] = await Promise.all([
+      this.exercises.find({ userId }).toArray(),
+      this.sessions.find({ userId }).sort({ startedAt: 1 }).toArray(),
+      this.bodyweight.find({ userId }).sort({ date: 1 }).toArray(),
+    ])
+    return {
+      profile: u.profile,
+      routine: u.routine,
+      settings: u.settings,
+      exercises: exercises.map((e) => e.data),
+      sessions: sessions.map((s) => s.data),
+      bodyweight: bodyweight.map((b) => ({ date: b.date, kg: b.kg })),
+    }
   }
-  putSettings(userId: string, s: SettingsT) {
-    return this.setColumn(userId, 'settings', s)
+  private async setUser(userId: string, fields: Partial<UserDoc>) {
+    await this.users.updateOne({ _id: userId }, { $set: { ...fields, updatedAt: new Date() } })
+  }
+  async putProfile(userId: string, p: Profile) {
+    await this.setUser(userId, { profile: p })
+  }
+  async putRoutine(userId: string, r: RoutineT) {
+    await this.setUser(userId, { routine: r })
+  }
+  async putSettings(userId: string, s: SettingsT) {
+    await this.setUser(userId, { settings: s })
   }
   async putExercise(userId: string, e: ExerciseT) {
-    await this.pool.query(
-      `insert into foco.exercises (user_id, id, data) values ($1, $2, $3)
-       on conflict (user_id, id) do update set data = excluded.data`,
-      [userId, e.id, e],
-    )
+    await this.exercises.updateOne({ userId, id: e.id }, { $set: { data: e } }, { upsert: true })
   }
   async putSession(userId: string, s: SessionT) {
-    await this.pool.query(
-      `insert into foco.sessions (user_id, id, started_at, data) values ($1, $2, $3, $4)
-       on conflict (user_id, id) do update set started_at = excluded.started_at, data = excluded.data, updated_at = now()`,
-      [userId, s.id, s.startedAt, s],
-    )
+    await this.sessions.updateOne({ userId, id: s.id }, { $set: { startedAt: s.startedAt, data: s } }, { upsert: true })
   }
   async deleteSession(userId: string, id: string) {
-    await this.pool.query('delete from foco.sessions where user_id = $1 and id = $2', [userId, id])
+    await this.sessions.deleteOne({ userId, id })
   }
   async putBodyweight(userId: string, date: string, kg: number) {
-    await this.pool.query(
-      `insert into foco.bodyweight (user_id, date, kg) values ($1, $2, $3)
-       on conflict (user_id, date) do update set kg = excluded.kg`,
-      [userId, date, kg],
-    )
+    await this.bodyweight.updateOne({ userId, date }, { $set: { kg: round1(kg) } }, { upsert: true })
   }
   async deleteUser(userId: string) {
-    await this.pool.query('delete from foco.users where id = $1', [userId])
+    await Promise.all([
+      this.exercises.deleteMany({ userId }),
+      this.sessions.deleteMany({ userId }),
+      this.bodyweight.deleteMany({ userId }),
+    ])
+    await this.users.deleteOne({ _id: userId })
   }
   async ping() {
-    await this.pool.query('select 1')
+    await this.client.db('admin').command({ ping: 1 })
   }
   async close() {
-    await this.pool.end()
+    await this.client.close()
   }
 }
