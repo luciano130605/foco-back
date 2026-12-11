@@ -4,7 +4,7 @@
  * - MemoryStore: tests y desarrollo local sin base.
  */
 import { MongoClient, type Collection, type Db } from 'mongodb'
-import type { ExerciseT, RoutineT, SessionT, SettingsT } from './schemas.js'
+import type { ExerciseT, RoutineT, SessionT, SettingsT, ShareCreateT } from './schemas.js'
 
 export interface Profile {
   id: string
@@ -33,6 +33,16 @@ export interface Snapshot {
   bodyweight: { date: string; kg: number }[]
 }
 
+/** Rutina compartida: copia fija de los días elegidos, tal como estaban al crear el link. */
+export interface Share extends ShareCreateT {
+  id: string
+  userId: string
+  createdAt: string
+}
+
+/** Cuántos links guarda cada cuenta: al crear uno más se borra el más viejo. */
+export const MAX_SHARES = 30
+
 export interface Store {
   createUser(u: User): Promise<boolean>
   userByEmail(email: string): Promise<User | null>
@@ -46,6 +56,11 @@ export interface Store {
   deleteSession(userId: string, id: string): Promise<void>
   putBodyweight(userId: string, date: string, kg: number): Promise<void>
   deleteUser(userId: string): Promise<void>
+  createShare(s: Share): Promise<void>
+  getShare(id: string): Promise<Share | null>
+  /** Los links de la cuenta, del más nuevo al más viejo. */
+  listShares(userId: string): Promise<Share[]>
+  deleteShare(userId: string, id: string): Promise<void>
   ping(): Promise<void>
   close(): Promise<void>
 }
@@ -60,6 +75,7 @@ interface MemUser extends User {
 
 export class MemoryStore implements Store {
   private users = new Map<string, MemUser>()
+  private shares = new Map<string, Share>()
   private get(id: string) {
     return this.users.get(id)
   }
@@ -117,6 +133,24 @@ export class MemoryStore implements Store {
   }
   async deleteUser(userId: string) {
     this.users.delete(userId)
+    for (const [id, sh] of this.shares) if (sh.userId === userId) this.shares.delete(id)
+  }
+  async createShare(sh: Share) {
+    this.shares.set(sh.id, structuredClone(sh))
+    for (const old of (await this.listShares(sh.userId)).slice(MAX_SHARES)) this.shares.delete(old.id)
+  }
+  async getShare(id: string) {
+    const sh = this.shares.get(id)
+    return sh ? structuredClone(sh) : null
+  }
+  async listShares(userId: string) {
+    return [...this.shares.values()]
+      .filter((x) => x.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((x) => structuredClone(x))
+  }
+  async deleteShare(userId: string, id: string) {
+    if (this.shares.get(id)?.userId === userId) this.shares.delete(id)
   }
   async ping() {}
   async close() {}
@@ -138,6 +172,9 @@ type UserDoc = {
 type ExerciseDoc = { userId: string; id: string; data: ExerciseT }
 type SessionDoc = { userId: string; id: string; startedAt: string; data: SessionT }
 type BodyweightDoc = { userId: string; date: string; kg: number }
+type ShareDoc = Omit<Share, 'id'> & { _id: string }
+
+const toShare = ({ _id, ...rest }: ShareDoc): Share => ({ id: _id, ...rest })
 
 const toUser = (d: UserDoc | null): User | null =>
   d ? { id: d._id, email: d.email, salt: d.salt, passHash: d.passHash, profile: d.profile } : null
@@ -150,6 +187,7 @@ export class MongoStore implements Store {
   private exercises: Collection<ExerciseDoc>
   private sessions: Collection<SessionDoc>
   private bodyweight: Collection<BodyweightDoc>
+  private shares: Collection<ShareDoc>
 
   private constructor(
     private client: MongoClient,
@@ -159,6 +197,7 @@ export class MongoStore implements Store {
     this.exercises = db.collection<ExerciseDoc>('exercises')
     this.sessions = db.collection<SessionDoc>('sessions')
     this.bodyweight = db.collection<BodyweightDoc>('bodyweight')
+    this.shares = db.collection<ShareDoc>('shares')
   }
 
   /** Conecta y crea los índices (se puede llamar varias veces). La base sale de la URL o es "foco". */
@@ -173,6 +212,7 @@ export class MongoStore implements Store {
       store.sessions.createIndex({ userId: 1, id: 1 }, { unique: true }),
       store.sessions.createIndex({ userId: 1, startedAt: 1 }),
       store.bodyweight.createIndex({ userId: 1, date: 1 }, { unique: true }),
+      store.shares.createIndex({ userId: 1, createdAt: -1 }),
     ])
     return store
   }
@@ -249,8 +289,25 @@ export class MongoStore implements Store {
       this.exercises.deleteMany({ userId }),
       this.sessions.deleteMany({ userId }),
       this.bodyweight.deleteMany({ userId }),
+      this.shares.deleteMany({ userId }),
     ])
     await this.users.deleteOne({ _id: userId })
+  }
+  async createShare(sh: Share) {
+    const { id, ...rest } = sh
+    await this.shares.insertOne({ _id: id, ...rest })
+    const old = await this.shares.find({ userId: sh.userId }, { projection: { _id: 1 } }).sort({ createdAt: -1 }).skip(MAX_SHARES).toArray()
+    if (old.length) await this.shares.deleteMany({ _id: { $in: old.map((o) => o._id) } })
+  }
+  async getShare(id: string) {
+    const d = await this.shares.findOne({ _id: id })
+    return d ? toShare(d) : null
+  }
+  async listShares(userId: string) {
+    return (await this.shares.find({ userId }).sort({ createdAt: -1 }).toArray()).map(toShare)
+  }
+  async deleteShare(userId: string, id: string) {
+    await this.shares.deleteOne({ _id: id, userId })
   }
   async ping() {
     await this.client.db('admin').command({ ping: 1 })

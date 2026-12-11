@@ -97,3 +97,68 @@ describe('datos del usuario', () => {
     expect(r.json().token).toBeTruthy()
   })
 })
+
+describe('rutinas compartidas', () => {
+  // Servidor aparte: el registro tiene límite de pedidos por minuto.
+  let app: Awaited<ReturnType<typeof buildServer>>
+  beforeAll(async () => {
+    app = await buildServer(new MemoryStore(), { jwtSecret: 'x'.repeat(40), origins: ['https://foco.lucianodelapena.com'] })
+  })
+  afterAll(() => app.close())
+  async function register(email: string) {
+    const r = await app.inject({ method: 'POST', url: '/auth/register', payload: { name: 'Luciano', email, password: 'clave-larga-1' } })
+    return { token: r.json().token as string }
+  }
+  const day = { weekday: 1, name: 'Empuje', focus: 'Pecho', exercises: [{ exerciseId: 'wger-73', sets: 4, reps: 8 }, { exerciseId: 'mio-x', sets: 3, reps: null }] }
+  const exercises = [
+    { id: 'wger-73', name: 'Press de banca', muscle: 'pecho', equipment: 'barra', custom: false, imageUrl: 'https://wger.de/media/exercise-images/73/a.png' },
+    { id: 'mio-x', name: 'Mi fondo', muscle: 'pecho', equipment: 'cuerpo', custom: true },
+    { id: 'wger-999', name: 'No usado', muscle: 'brazos', equipment: 'barra', custom: false },
+  ]
+  const payload = { title: 'Rutina de Lu', days: [day], exercises }
+
+  it('crea un link que cualquiera puede abrir, sin datos de la cuenta', async () => {
+    const { token } = await register('share@a.com')
+    const r = await app.inject({ method: 'POST', url: '/me/shares', headers: as(token), payload })
+    expect(r.statusCode).toBe(201)
+    const { id } = r.json()
+    expect(id).toMatch(/^[A-Za-z0-9]{10}$/)
+    const pub = await app.inject({ method: 'GET', url: `/shares/${id}` })
+    expect(pub.statusCode).toBe(200)
+    const body = pub.json()
+    expect(body).toMatchObject({ id, title: 'Rutina de Lu', days: [day] })
+    expect(body.exercises.map((e: { id: string }) => e.id)).toEqual(['wger-73', 'mio-x'])
+    expect(JSON.stringify(body)).not.toMatch(/share@a\.com|userId|sessions/)
+  })
+
+  it('valida lo que se comparte', async () => {
+    const { token } = await register('share@b.com')
+    const h = as(token)
+    expect((await app.inject({ method: 'POST', url: '/me/shares', payload })).statusCode).toBe(401)
+    const missing = { ...payload, exercises: [exercises[0]] }
+    expect((await app.inject({ method: 'POST', url: '/me/shares', headers: h, payload: missing })).statusCode).toBe(400)
+    const badImage = { ...payload, exercises: [{ ...exercises[0], imageUrl: 'https://malo.com/x.png' }, exercises[1]] }
+    expect((await app.inject({ method: 'POST', url: '/me/shares', headers: h, payload: badImage })).statusCode).toBe(400)
+    expect((await app.inject({ method: 'POST', url: '/me/shares', headers: h, payload: { ...payload, days: [] } })).statusCode).toBe(400)
+  })
+
+  it('lista y deja de compartir solo los propios', async () => {
+    const a = await register('share@c.com')
+    const b = await register('share@d.com')
+    const { id } = (await app.inject({ method: 'POST', url: '/me/shares', headers: as(a.token), payload })).json()
+    expect((await app.inject({ method: 'GET', url: '/me/shares', headers: as(a.token) })).json()).toMatchObject([{ id, title: 'Rutina de Lu', days: 1 }])
+    expect((await app.inject({ method: 'GET', url: '/me/shares', headers: as(b.token) })).json()).toEqual([])
+    await app.inject({ method: 'DELETE', url: `/me/shares/${id}`, headers: as(b.token) })
+    expect((await app.inject({ method: 'GET', url: `/shares/${id}` })).statusCode).toBe(200)
+    await app.inject({ method: 'DELETE', url: `/me/shares/${id}`, headers: as(a.token) })
+    expect((await app.inject({ method: 'GET', url: `/shares/${id}` })).statusCode).toBe(404)
+    expect((await app.inject({ method: 'GET', url: '/shares/no-existe' })).statusCode).toBe(404)
+  })
+
+  it('al borrar la cuenta se borran sus links', async () => {
+    const { token } = await register('share@e.com')
+    const { id } = (await app.inject({ method: 'POST', url: '/me/shares', headers: as(token), payload })).json()
+    await app.inject({ method: 'DELETE', url: '/me', headers: as(token) })
+    expect((await app.inject({ method: 'GET', url: `/shares/${id}` })).statusCode).toBe(404)
+  })
+})

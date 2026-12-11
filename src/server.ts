@@ -2,7 +2,7 @@ import cors from '@fastify/cors'
 import jwt from '@fastify/jwt'
 import rateLimit from '@fastify/rate-limit'
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { checkPassword, hashPassword } from './auth.js'
 import { Catalog } from './catalog.js'
@@ -17,9 +17,10 @@ import {
   Register,
   Routine,
   Settings,
+  ShareCreate,
   WorkoutSession,
 } from './schemas.js'
-import type { Profile, Store } from './store.js'
+import type { Profile, Share, Store } from './store.js'
 
 export interface Config {
   jwtSecret: string
@@ -58,6 +59,14 @@ function parse<T extends z.ZodType>(schema: T, data: unknown): z.infer<T> {
 }
 
 const IdParam = z.object({ id: z.string().min(1).max(80) })
+const ShareParam = z.object({ id: z.string().regex(/^[A-Za-z0-9]{10}$/) })
+
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+/** Id corto para el link (10 letras, ~58 bits: no se puede adivinar). */
+const shareId = () => Array.from({ length: 10 }, () => ALPHABET[randomInt(ALPHABET.length)]).join('')
+
+/** Lo que ve cualquiera con el link: la rutina y nada de la cuenta. */
+const publicShare = (sh: Share) => ({ id: sh.id, title: sh.title, createdAt: sh.createdAt, days: sh.days, exercises: sh.exercises })
 const DateParam = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })
 
 export async function buildServer(store: Store, cfg: Config) {
@@ -186,6 +195,46 @@ export async function buildServer(store: Store, cfg: Config) {
     const { kg } = parse(BodyWeight, req.body)
     await store.putBodyweight(user.id, date, kg)
     return { ok: true }
+  })
+
+  /* ---------- rutinas compartidas ---------- */
+
+  /** Crea un link con una copia de los días elegidos. Solo guarda la rutina: ni email ni entrenos. */
+  app.post('/me/shares', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
+    const user = await auth(req)
+    const body = parse(ShareCreate, req.body)
+    // Solo los ejercicios que usan los días.
+    const used = new Set(body.days.flatMap((d) => d.exercises.map((e) => e.exerciseId)))
+    const share: Share = {
+      id: shareId(),
+      userId: user.id,
+      createdAt: new Date().toISOString(),
+      title: body.title,
+      days: body.days,
+      exercises: body.exercises.filter((e, i, all) => used.has(e.id) && all.findIndex((x) => x.id === e.id) === i),
+    }
+    await store.createShare(share)
+    return reply.status(201).send(publicShare(share))
+  })
+
+  app.get('/me/shares', async (req) => {
+    const user = await auth(req)
+    return (await store.listShares(user.id)).map((sh) => ({ id: sh.id, title: sh.title, createdAt: sh.createdAt, days: sh.days.length }))
+  })
+
+  app.delete('/me/shares/:id', async (req) => {
+    const user = await auth(req)
+    const { id } = parse(ShareParam, req.params)
+    await store.deleteShare(user.id, id)
+    return { ok: true }
+  })
+
+  /** Público: lo abre cualquiera que tenga el link, con o sin cuenta. */
+  app.get('/shares/:id', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req) => {
+    const p = ShareParam.safeParse(req.params)
+    const sh = p.success ? await store.getShare(p.data.id) : null
+    if (!sh) throw new HttpError(404, 'Ese link no existe o lo dejaron de compartir.')
+    return publicShare(sh)
   })
 
   /** Borra la cuenta y todos sus datos. */

@@ -76,6 +76,29 @@ export const Settings = z.object({
   }),
 })
 
+/** Ejercicio dentro de una rutina compartida: lo justo para mostrarlo e importarlo. */
+export const SharedExercise = z.object({
+  id,
+  name: text(80).min(1),
+  muscle: MuscleGroup,
+  equipment: Equipment,
+  custom: z.boolean(),
+  // Solo fotos de wger: la página pública no carga imágenes de cualquier lado.
+  imageUrl: z.string().url().max(500).startsWith('https://wger.de/').optional(),
+})
+
+/** Lo que manda la app para crear un link: una copia de los días elegidos. */
+export const ShareCreate = z
+  .object({
+    title: text(60).min(1),
+    days: z.array(RoutineDay).min(1).max(7).refine((d) => new Set(d.map((x) => x.weekday)).size === d.length, 'días repetidos'),
+    exercises: z.array(SharedExercise).max(210),
+  })
+  .refine((s) => {
+    const known = new Set(s.exercises.map((e) => e.id))
+    return s.days.every((d) => d.exercises.every((e) => known.has(e.exerciseId)))
+  }, 'falta algún ejercicio')
+
 export const Register = z.object({
   name: text(60).min(1),
   email: z.string().trim().toLowerCase().email().max(120),
@@ -91,3 +114,4 @@ export type ExerciseT = z.infer<typeof Exercise>
 export type RoutineT = z.infer<typeof Routine>
 export type SessionT = z.infer<typeof WorkoutSession>
 export type SettingsT = z.infer<typeof Settings>
+export type ShareCreateT = z.infer<typeof ShareCreate>

@@ -38,10 +38,14 @@ TEST_MONGODB_URI=mongodb://… npm test   # además prueba contra MongoDB real
 | PUT / DELETE | `/me/sessions/:id` | Un entreno |
 | PUT | `/me/bodyweight/:date` | Peso del día `{ kg }` |
 | DELETE | `/me` | Borra la cuenta y todo |
+| POST | `/me/shares` | `{ title, days, exercises }` → link para compartir (copia fija de esos días) |
+| GET / DELETE | `/me/shares` · `/me/shares/:id` | Links propios / dejar de compartir uno |
+| GET | `/shares/:id` | Público: la rutina compartida (sin email, entrenos ni nada de la cuenta) |
 
 | POST | `/mcp` | Conector de Claude (MCP), ver abajo |
 
-Las rutas `/me` piden `Authorization: Bearer <token>`. Login y registro tienen límite de 10
+Las rutas `/me` piden `Authorization: Bearer <token>`. Cada cuenta guarda hasta 30 links
+(al crear otro se borra el más viejo); las fotos de una rutina compartida solo pueden ser de wger.de. Login y registro tienen límite de 10
 pedidos por minuto. Las contraseñas se guardan con scrypt y sal propia.
 
 ## Conector de Claude (MCP)
