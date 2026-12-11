@@ -1,17 +1,18 @@
 /**
- * OAuth 2.1 para el conector de Claude (MCP). Claude se registra solo (registro dinámico),
- * manda a la persona a entrar con su cuenta de Foco y recibe un token que sirve únicamente
- * para /mcp. No guarda nada en la base: clientes, códigos y tokens son JWT firmados.
+ * OAuth 2.1 para el conector de Foco (MCP), en Claude o ChatGPT. El asistente se registra solo
+ * (registro dinámico), manda a la persona a entrar con su cuenta de Foco y recibe un token que
+ * sirve únicamente para /mcp. Clientes, códigos y tokens son JWT firmados; en la base solo queda
+ * qué asistente se conectó a cada cuenta y cuándo la usó por última vez (para mostrarlo en el perfil).
  */
 import { createHash, randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { checkPassword } from './auth.js'
-import type { Store } from './store.js'
+import type { Assistant, Store } from './store.js'
 
 export interface OAuthConfig {
   /** Dirección pública de la API, sin barra final (https://api.foco.lucianodelapena.com). */
   publicUrl: string
-  /** Hosts a los que se puede volver después de entrar (los de Claude). */
+  /** Hosts a los que se puede volver después de entrar (los de Claude y ChatGPT). */
   redirectHosts: string[]
 }
 
@@ -36,6 +37,24 @@ class OAuthError extends Error {
     super(message)
   }
 }
+
+/** Qué asistente es, según a dónde vuelve el ingreso. */
+export function assistantFor(redirectUri: string): Assistant {
+  try {
+    const h = new URL(redirectUri).hostname
+    const is = (d: string) => h === d || h.endsWith(`.${d}`)
+    if (is('claude.ai') || is('claude.com') || is('anthropic.com')) return 'claude'
+    if (is('chatgpt.com') || is('openai.com')) return 'chatgpt'
+  } catch {
+    /* dirección rara: no es ninguno de los dos */
+  }
+  return 'otro'
+}
+
+const ASSISTANT_NAME: Record<Assistant, string> = { claude: 'Claude', chatgpt: 'ChatGPT', otro: 'Un asistente' }
+
+/** Los tokens viejos no dicen el asistente: antes solo se podía conectar Claude. */
+export const assistantOf = (v: unknown): Assistant => (v === 'chatgpt' || v === 'otro' ? v : 'claude')
 
 export function protectedResourceUrl(cfg: OAuthConfig) {
   return `${cfg.publicUrl}/.well-known/oauth-protected-resource`
@@ -82,7 +101,7 @@ export async function registerOAuth(app: FastifyInstance, store: Store, cfg: OAu
   app.get('/.well-known/oauth-authorization-server', async () => serverMeta)
   app.get('/.well-known/oauth-authorization-server/mcp', async () => serverMeta)
 
-  /* ---------- registro del cliente (Claude) ---------- */
+  /* ---------- registro del cliente (Claude o ChatGPT) ---------- */
 
   app.post('/oauth/register', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
     const body = (req.body ?? {}) as { redirect_uris?: unknown; client_name?: unknown }
@@ -91,7 +110,7 @@ export async function registerOAuth(app: FastifyInstance, store: Store, cfg: OAu
       return reply.status(400).send({ error: 'invalid_redirect_uri', error_description: 'Faltan redirect_uris.' })
     const bad = uris.find((u) => !allowedRedirect(u))
     if (bad) return reply.status(400).send({ error: 'invalid_redirect_uri', error_description: `Dirección no permitida: ${bad}` })
-    const name = str(body.client_name)?.slice(0, 80) ?? 'Claude'
+    const name = str(body.client_name)?.slice(0, 80) ?? ASSISTANT_NAME[assistantFor(uris[0]!)]
     const client_id = app.jwt.sign({ sub: 'client', typ: 'client', ru: uris, name }, { expiresIn: '3650d' })
     return reply.status(201).send({
       client_id,
@@ -109,7 +128,7 @@ export async function registerOAuth(app: FastifyInstance, store: Store, cfg: OAu
     try {
       const p = app.jwt.verify<{ typ?: string; ru?: string[]; name?: string }>(clientId)
       if (p.typ !== 'client' || !Array.isArray(p.ru)) throw new Error()
-      return { redirectUris: p.ru, name: p.name ?? 'Claude' }
+      return { redirectUris: p.ru, name: p.name ?? ASSISTANT_NAME[assistantFor(p.ru[0] ?? '')] }
     } catch {
       throw new OAuthError('invalid_client', 'Cliente desconocido.', 401)
     }
@@ -117,7 +136,7 @@ export async function registerOAuth(app: FastifyInstance, store: Store, cfg: OAu
 
   /* ---------- pantalla de ingreso ---------- */
 
-  /** Revisa el pedido; si algo está mal, no se puede volver a Claude con seguridad. */
+  /** Revisa el pedido; si algo está mal, no se puede volver al asistente con seguridad. */
   const checkAuthorize = (q: Params) => {
     const client = readClient(q.client_id)
     if (!q.redirect_uri || !client.redirectUris.includes(q.redirect_uri)) throw new OAuthError('invalid_request', 'Dirección de vuelta no registrada.')
@@ -134,7 +153,7 @@ export async function registerOAuth(app: FastifyInstance, store: Store, cfg: OAu
       .header('x-frame-options', 'DENY')
       .header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
       .send(`<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Foco · Conectar con Claude</title><style>
+<title>Foco · Conectar</title><style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0d0d;color:#f2f2f2;font:16px/1.45 system-ui,-apple-system,sans-serif}
 main{width:min(380px,92vw);padding:28px 24px;border:1px solid #2a2a2a;border-radius:18px;background:#141414}
 h1{margin:0 0 4px;font-size:26px;letter-spacing:-.02em}p{margin:0 0 18px;color:#a8a8a8}
@@ -187,7 +206,15 @@ ${error ? `<p class="err">${esc(error)}</p>` : ''}
     if (!user || !ok) return page(reply, 401, form(q, client.name, 'Email o contraseña incorrectos.', email))
 
     const code = app.jwt.sign(
-      { sub: user.id, typ: 'code', jti: randomUUID(), cid: b64url(sha256(q.client_id!)), ru: q.redirect_uri!, cc: q.code_challenge! },
+      {
+        sub: user.id,
+        typ: 'code',
+        jti: randomUUID(),
+        cid: b64url(sha256(q.client_id!)),
+        ru: q.redirect_uri!,
+        cc: q.code_challenge!,
+        as: assistantFor(q.redirect_uri!),
+      },
       { expiresIn: '5m' },
     )
     const to = new URL(q.redirect_uri!)
@@ -209,20 +236,24 @@ ${error ? `<p class="err">${esc(error)}</p>` : ''}
     return true
   }
 
-  const issue = (userId: string) => ({
-    access_token: app.jwt.sign({ sub: userId, typ: 'mcp', aud: resource }, { expiresIn: ACCESS_TTL_SEC }),
-    token_type: 'Bearer',
-    expires_in: ACCESS_TTL_SEC,
-    refresh_token: app.jwt.sign({ sub: userId, typ: 'refresh', jti: randomUUID() }, { expiresIn: REFRESH_TTL }),
-    scope: 'rutina',
-  })
+  /** Da los tokens y anota que ese asistente usó la cuenta (si falla la anotación, igual conecta). */
+  const issue = async (userId: string, assistant: Assistant) => {
+    await store.touchConnection(userId, assistant, new Date().toISOString()).catch((e) => app.log.error(e))
+    return {
+      access_token: app.jwt.sign({ sub: userId, typ: 'mcp', aud: resource, as: assistant }, { expiresIn: ACCESS_TTL_SEC }),
+      token_type: 'Bearer',
+      expires_in: ACCESS_TTL_SEC,
+      refresh_token: app.jwt.sign({ sub: userId, typ: 'refresh', jti: randomUUID(), as: assistant }, { expiresIn: REFRESH_TTL }),
+      scope: 'rutina',
+    }
+  }
 
   app.post('/oauth/token', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (req, reply) => {
     reply.header('cache-control', 'no-store')
     const b = (req.body ?? {}) as Params
     try {
       if (b.grant_type === 'authorization_code') {
-        let p: { sub: string; typ?: string; jti?: string; cid?: string; ru?: string; cc?: string }
+        let p: { sub: string; typ?: string; jti?: string; cid?: string; ru?: string; cc?: string; as?: string }
         try {
           p = app.jwt.verify(b.code ?? '')
         } catch {
@@ -234,10 +265,10 @@ ${error ? `<p class="err">${esc(error)}</p>` : ''}
         if (!b.code_verifier || b64url(sha256(b.code_verifier)) !== p.cc) throw new OAuthError('invalid_grant', 'PKCE no coincide.')
         if (!markUsed(p.jti)) throw new OAuthError('invalid_grant', 'El código ya se usó.')
         if (!(await store.userById(p.sub))) throw new OAuthError('invalid_grant', 'La cuenta ya no existe.')
-        return issue(p.sub)
+        return await issue(p.sub, p.as ? assistantOf(p.as) : assistantFor(p.ru ?? ''))
       }
       if (b.grant_type === 'refresh_token') {
-        let p: { sub: string; typ?: string }
+        let p: { sub: string; typ?: string; as?: string }
         try {
           p = app.jwt.verify(b.refresh_token ?? '')
         } catch {
@@ -245,7 +276,7 @@ ${error ? `<p class="err">${esc(error)}</p>` : ''}
         }
         if (p.typ !== 'refresh') throw new OAuthError('invalid_grant', 'Token inválido.')
         if (!(await store.userById(p.sub))) throw new OAuthError('invalid_grant', 'La cuenta ya no existe.')
-        return issue(p.sub)
+        return await issue(p.sub, assistantOf(p.as))
       }
       throw new OAuthError('unsupported_grant_type', 'grant_type no soportado.')
     } catch (e) {

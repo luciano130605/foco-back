@@ -33,4 +33,18 @@ describe.skipIf(!url)('MongoStore', () => {
     expect(await store.snapshot(id)).toBeNull()
     await store.close()
   })
+  it('anota los asistentes conectados', async () => {
+    const store = await MongoStore.connect(url!)
+    const id = crypto.randomUUID()
+    await store.touchConnection(id, 'claude', '2026-12-10T00:00:00.000Z')
+    await store.touchConnection(id, 'claude', '2026-12-11T00:00:00.000Z')
+    await store.touchConnection(id, 'chatgpt', '2026-12-09T00:00:00.000Z')
+    expect(await store.listConnections(id)).toEqual([
+      { assistant: 'claude', connectedAt: '2026-12-10T00:00:00.000Z', lastUsedAt: '2026-12-11T00:00:00.000Z' },
+      { assistant: 'chatgpt', connectedAt: '2026-12-09T00:00:00.000Z', lastUsedAt: '2026-12-09T00:00:00.000Z' },
+    ])
+    await store.deleteUser(id)
+    expect(await store.listConnections(id)).toEqual([])
+    await store.close()
+  })
 })

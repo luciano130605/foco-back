@@ -29,7 +29,7 @@ export interface Config {
   tokenTtl?: string
   /** Dirección pública de la API, para el conector de Claude (OAuth + MCP). */
   publicUrl?: string
-  /** Hosts a los que OAuth puede volver (los de Claude). */
+  /** Hosts a los que OAuth puede volver (los de Claude y ChatGPT). */
   redirectHosts?: string[]
   /** Catálogo de ejercicios para el conector (en tests, uno con fetch falso). */
   catalog?: Catalog
@@ -67,6 +67,8 @@ const shareId = () => Array.from({ length: 10 }, () => ALPHABET[randomInt(ALPHAB
 
 /** Lo que ve cualquiera con el link: la rutina y nada de la cuenta. */
 const publicShare = (sh: Share) => ({ id: sh.id, title: sh.title, createdAt: sh.createdAt, days: sh.days, exercises: sh.exercises })
+/** Lo que dura el acceso de un asistente sin usarse (igual que su refresh token). */
+const CONNECTION_DAYS = 90
 const DateParam = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })
 
 export async function buildServer(store: Store, cfg: Config) {
@@ -237,6 +239,22 @@ export async function buildServer(store: Store, cfg: Config) {
     return publicShare(sh)
   })
 
+  /* ---------- asistentes conectados ---------- */
+
+  /**
+   * Qué asistentes (Claude, ChatGPT) usaron el conector de esta cuenta y cuándo.
+   * Un asistente renueva su acceso al menos cada 90 días mientras siga conectado;
+   * si pasó más, el acceso ya venció y hay que volver a conectarlo.
+   */
+  app.get('/me/connections', async (req) => {
+    const user = await auth(req)
+    const cutoff = Date.now() - CONNECTION_DAYS * 86_400_000
+    return (await store.listConnections(user.id)).map((c) => ({
+      ...c,
+      active: Date.parse(c.lastUsedAt) >= cutoff,
+    }))
+  })
+
   /** Borra la cuenta y todos sus datos. */
   app.delete('/me', async (req) => {
     const user = await auth(req)
@@ -246,7 +264,7 @@ export async function buildServer(store: Store, cfg: Config) {
 
   const oauth = {
     publicUrl: (cfg.publicUrl ?? 'http://localhost:8080').replace(/\/+$/, ''),
-    redirectHosts: cfg.redirectHosts ?? ['claude.ai', 'claude.com'],
+    redirectHosts: cfg.redirectHosts ?? ['claude.ai', 'claude.com', 'chatgpt.com'],
   }
   registerIcons(app)
   await registerOAuth(app, store, oauth)

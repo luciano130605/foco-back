@@ -43,6 +43,17 @@ export interface Share extends ShareCreateT {
 /** Cuántos links guarda cada cuenta: al crear uno más se borra el más viejo. */
 export const MAX_SHARES = 30
 
+/** Asistentes que se conectan a Foco por el conector (OAuth + MCP). */
+export const ASSISTANTS = ['claude', 'chatgpt', 'otro'] as const
+export type Assistant = (typeof ASSISTANTS)[number]
+
+/** Un asistente conectado a la cuenta: cuándo se conectó y cuándo la usó por última vez. */
+export interface Connection {
+  assistant: Assistant
+  connectedAt: string
+  lastUsedAt: string
+}
+
 export interface Store {
   createUser(u: User): Promise<boolean>
   userByEmail(email: string): Promise<User | null>
@@ -61,6 +72,9 @@ export interface Store {
   /** Los links de la cuenta, del más nuevo al más viejo. */
   listShares(userId: string): Promise<Share[]>
   deleteShare(userId: string, id: string): Promise<void>
+  /** Anota que el asistente usó la cuenta (al conectarse o al renovar/usar el token). */
+  touchConnection(userId: string, assistant: Assistant, at: string): Promise<void>
+  listConnections(userId: string): Promise<Connection[]>
   ping(): Promise<void>
   close(): Promise<void>
 }
@@ -76,6 +90,7 @@ interface MemUser extends User {
 export class MemoryStore implements Store {
   private users = new Map<string, MemUser>()
   private shares = new Map<string, Share>()
+  private connections = new Map<string, Connection & { userId: string }>()
   private get(id: string) {
     return this.users.get(id)
   }
@@ -134,6 +149,7 @@ export class MemoryStore implements Store {
   async deleteUser(userId: string) {
     this.users.delete(userId)
     for (const [id, sh] of this.shares) if (sh.userId === userId) this.shares.delete(id)
+    for (const [id, c] of this.connections) if (c.userId === userId) this.connections.delete(id)
   }
   async createShare(sh: Share) {
     this.shares.set(sh.id, structuredClone(sh))
@@ -151,6 +167,17 @@ export class MemoryStore implements Store {
   }
   async deleteShare(userId: string, id: string) {
     if (this.shares.get(id)?.userId === userId) this.shares.delete(id)
+  }
+  async touchConnection(userId: string, assistant: Assistant, at: string) {
+    const key = `${userId}:${assistant}`
+    const old = this.connections.get(key)
+    this.connections.set(key, { userId, assistant, connectedAt: old?.connectedAt ?? at, lastUsedAt: at })
+  }
+  async listConnections(userId: string) {
+    return [...this.connections.values()]
+      .filter((c) => c.userId === userId)
+      .sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt))
+      .map(({ assistant, connectedAt, lastUsedAt }) => ({ assistant, connectedAt, lastUsedAt }))
   }
   async ping() {}
   async close() {}
@@ -173,6 +200,7 @@ type ExerciseDoc = { userId: string; id: string; data: ExerciseT }
 type SessionDoc = { userId: string; id: string; startedAt: string; data: SessionT }
 type BodyweightDoc = { userId: string; date: string; kg: number }
 type ShareDoc = Omit<Share, 'id'> & { _id: string }
+type ConnectionDoc = Connection & { _id: string; userId: string }
 
 const toShare = ({ _id, ...rest }: ShareDoc): Share => ({ id: _id, ...rest })
 
@@ -188,6 +216,7 @@ export class MongoStore implements Store {
   private sessions: Collection<SessionDoc>
   private bodyweight: Collection<BodyweightDoc>
   private shares: Collection<ShareDoc>
+  private connections: Collection<ConnectionDoc>
 
   private constructor(
     private client: MongoClient,
@@ -198,6 +227,7 @@ export class MongoStore implements Store {
     this.sessions = db.collection<SessionDoc>('sessions')
     this.bodyweight = db.collection<BodyweightDoc>('bodyweight')
     this.shares = db.collection<ShareDoc>('shares')
+    this.connections = db.collection<ConnectionDoc>('connections')
   }
 
   /** Conecta y crea los índices (se puede llamar varias veces). La base sale de la URL o es "foco". */
@@ -213,6 +243,7 @@ export class MongoStore implements Store {
       store.sessions.createIndex({ userId: 1, startedAt: 1 }),
       store.bodyweight.createIndex({ userId: 1, date: 1 }, { unique: true }),
       store.shares.createIndex({ userId: 1, createdAt: -1 }),
+      store.connections.createIndex({ userId: 1 }),
     ])
     return store
   }
@@ -290,6 +321,7 @@ export class MongoStore implements Store {
       this.sessions.deleteMany({ userId }),
       this.bodyweight.deleteMany({ userId }),
       this.shares.deleteMany({ userId }),
+      this.connections.deleteMany({ userId }),
     ])
     await this.users.deleteOne({ _id: userId })
   }
@@ -308,6 +340,17 @@ export class MongoStore implements Store {
   }
   async deleteShare(userId: string, id: string) {
     await this.shares.deleteOne({ _id: id, userId })
+  }
+  async touchConnection(userId: string, assistant: Assistant, at: string) {
+    await this.connections.updateOne(
+      { _id: `${userId}:${assistant}` },
+      { $set: { lastUsedAt: at }, $setOnInsert: { userId, assistant, connectedAt: at } },
+      { upsert: true },
+    )
+  }
+  async listConnections(userId: string) {
+    const docs = await this.connections.find({ userId }).sort({ lastUsedAt: -1 }).toArray()
+    return docs.map(({ assistant, connectedAt, lastUsedAt }) => ({ assistant, connectedAt, lastUsedAt }))
   }
   async ping() {
     await this.client.db('admin').command({ ping: 1 })

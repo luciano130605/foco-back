@@ -6,7 +6,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { iconList } from './icons.js'
 import { search, type Catalog, type CatalogExercise } from './catalog.js'
-import { protectedResourceUrl, type OAuthConfig } from './oauth.js'
+import { assistantOf, protectedResourceUrl, type OAuthConfig } from './oauth.js'
 import { MuscleGroup, Equipment, Routine, type RoutineT } from './schemas.js'
 import type { Store } from './store.js'
 
@@ -153,14 +153,27 @@ const rpcError = (id: unknown, code: number, message: string) => ({ jsonrpc: '2.
 export async function registerMcp(app: FastifyInstance, store: Store, catalog: Catalog, cfg: OAuthConfig) {
   const resource = `${cfg.publicUrl}/mcp`
 
+  // Último uso de cada asistente: se anota como mucho cada 10 minutos por cuenta.
+  const lastTouch = new Map<string, number>()
+  const touch = (userId: string, assistant: ReturnType<typeof assistantOf>) => {
+    const key = `${userId}:${assistant}`
+    const now = Date.now()
+    if (now - (lastTouch.get(key) ?? 0) < 10 * 60_000) return
+    if (lastTouch.size > 5000) lastTouch.clear()
+    lastTouch.set(key, now)
+    store.touchConnection(userId, assistant, new Date(now).toISOString()).catch((e) => app.log.error(e))
+  }
+
   const authUser = async (req: FastifyRequest) => {
     const h = req.headers.authorization
     const token = h?.startsWith('Bearer ') ? h.slice(7) : ''
     if (!token) return null
     try {
-      const p = app.jwt.verify<{ sub: string; typ?: string; aud?: string }>(token)
+      const p = app.jwt.verify<{ sub: string; typ?: string; aud?: string; as?: string }>(token)
       if (p.typ !== 'mcp' || p.aud !== resource) return null
-      return await store.userById(p.sub)
+      const user = await store.userById(p.sub)
+      if (user) touch(user.id, assistantOf(p.as))
+      return user
     } catch {
       return null
     }

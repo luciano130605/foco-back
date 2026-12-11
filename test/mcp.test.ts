@@ -5,7 +5,9 @@ import { buildServer } from '../src/server.js'
 import { MemoryStore } from '../src/store.js'
 
 const BASE = 'https://api.foco.test'
-const REDIRECT = 'https://claude.ai/api/mcp/auth_callback'
+const CLAUDE_REDIRECT = 'https://claude.ai/api/mcp/auth_callback'
+const REDIRECT = CLAUDE_REDIRECT
+const CHATGPT_REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect'
 
 // wger falso: dos páginas.
 const ex = (id: number, cat: number, equip: number[], es: string, desc = '') => ({
@@ -53,8 +55,8 @@ async function account(email: string) {
 }
 
 /** Hace todo el ingreso como lo haría Claude y devuelve los tokens. */
-async function connect(email: string, password = 'clave-larga-1') {
-  const reg = await app.inject({ method: 'POST', url: '/oauth/register', payload: { client_name: 'Claude', redirect_uris: [REDIRECT] } })
+async function connect(email: string, password = 'clave-larga-1', REDIRECT = CLAUDE_REDIRECT, clientName = 'Claude') {
+  const reg = await app.inject({ method: 'POST', url: '/oauth/register', payload: { client_name: clientName, redirect_uris: [REDIRECT] } })
   expect(reg.statusCode).toBe(201)
   const clientId = reg.json().client_id as string
   const params = {
@@ -277,5 +279,75 @@ describe('herramientas', () => {
     }
     const home = await app.inject({ method: 'GET', url: '/' })
     expect(home.body).toContain('rel="icon"')
+  })
+})
+
+describe('asistentes conectados', () => {
+  const list = async (appToken: string) => {
+    const r = await app.inject({ method: 'GET', url: '/me/connections', headers: { authorization: `Bearer ${appToken}` } })
+    expect(r.statusCode).toBe(200)
+    return r.json() as { assistant: string; connectedAt: string; lastUsedAt: string; active: boolean }[]
+  }
+
+  it('sin conectar no hay ninguno, y pide sesión de la app', async () => {
+    const appToken = await account('nadie@foco.com')
+    expect(await list(appToken)).toEqual([])
+    expect((await app.inject({ method: 'GET', url: '/me/connections' })).statusCode).toBe(401)
+  })
+
+  it('anota Claude al conectarse', async () => {
+    const appToken = await account('claude@foco.com')
+    const { tok } = await connect('claude@foco.com')
+    expect(tok!.statusCode).toBe(200)
+    const [c, ...rest] = await list(appToken)
+    expect(rest).toEqual([])
+    expect(c).toMatchObject({ assistant: 'claude', active: true })
+    // El token del conector no sirve para ver esto (es de la app).
+    const r = await app.inject({ method: 'GET', url: '/me/connections', headers: { authorization: `Bearer ${tok!.json().access_token}` } })
+    expect(r.statusCode).toBe(401)
+  })
+
+  it('ChatGPT se puede conectar y queda anotado aparte', async () => {
+    const appToken = await account('gpt@foco.com')
+    const { tok, login } = await connect('gpt@foco.com', 'clave-larga-1', CHATGPT_REDIRECT, 'ChatGPT')
+    expect(login.statusCode).toBe(302)
+    expect(tok!.statusCode).toBe(200)
+    const r = await rpc(tok!.json().access_token, 'tools/list')
+    expect(r.statusCode).toBe(200)
+    await connect('gpt@foco.com')
+    const got = await list(appToken)
+    expect(got.map((c) => c.assistant).sort()).toEqual(['chatgpt', 'claude'])
+    expect(got.every((c) => c.active)).toBe(true)
+  })
+
+  it('la pantalla de ingreso nombra al asistente aunque no mande nombre', async () => {
+    const reg = (await app.inject({ method: 'POST', url: '/oauth/register', payload: { redirect_uris: [CHATGPT_REDIRECT] } })).json()
+    const q = new URLSearchParams({ response_type: 'code', client_id: reg.client_id, redirect_uri: CHATGPT_REDIRECT, code_challenge: challenge, code_challenge_method: 'S256' })
+    const page = await app.inject({ method: 'GET', url: `/oauth/authorize?${q}` })
+    expect(page.body).toContain('ChatGPT quiere ver y editar tu rutina')
+  })
+
+  it('un refresh token de antes (sin asistente) cuenta como Claude', async () => {
+    const appToken = await account('viejo@foco.com')
+    const me = (await app.inject({ method: 'GET', url: '/me/snapshot', headers: { authorization: `Bearer ${appToken}` } })).json()
+    const old = app.jwt.sign({ sub: me.profile.id, typ: 'refresh', jti: 'x1' }, { expiresIn: '90d' })
+    const r = await app.inject({ method: 'POST', url: '/oauth/token', ...form({ grant_type: 'refresh_token', refresh_token: old }) })
+    expect(r.statusCode).toBe(200)
+    expect((await list(appToken)).map((c) => c.assistant)).toEqual(['claude'])
+    // El refresh nuevo ya dice qué asistente es.
+    const again = await app.inject({ method: 'POST', url: '/oauth/token', ...form({ grant_type: 'refresh_token', refresh_token: r.json().refresh_token }) })
+    expect(again.statusCode).toBe(200)
+    expect((await list(appToken)).map((c) => c.assistant)).toEqual(['claude'])
+  })
+
+  it('al borrar la cuenta se borran sus conexiones', async () => {
+    const store = new MemoryStore()
+    await store.touchConnection('u1', 'claude', '2026-01-01T00:00:00.000Z')
+    await store.touchConnection('u1', 'claude', '2026-02-01T00:00:00.000Z')
+    expect(await store.listConnections('u1')).toEqual([
+      { assistant: 'claude', connectedAt: '2026-01-01T00:00:00.000Z', lastUsedAt: '2026-02-01T00:00:00.000Z' },
+    ])
+    await store.deleteUser('u1')
+    expect(await store.listConnections('u1')).toEqual([])
   })
 })
