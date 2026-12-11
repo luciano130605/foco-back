@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { checkPassword, hashPassword } from './auth.js'
 import { Catalog } from './catalog.js'
+import { registerIcons } from './icons.js'
 import { registerMcp } from './mcp.js'
 import { registerOAuth } from './oauth.js'
 import {
@@ -198,6 +199,7 @@ export async function buildServer(store: Store, cfg: Config) {
     publicUrl: (cfg.publicUrl ?? 'http://localhost:8080').replace(/\/+$/, ''),
     redirectHosts: cfg.redirectHosts ?? ['claude.ai', 'claude.com'],
   }
+  registerIcons(app)
   await registerOAuth(app, store, oauth)
   await registerMcp(app, store, cfg.catalog ?? new Catalog(), oauth)
 

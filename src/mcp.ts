@@ -4,6 +4,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
+import { iconList } from './icons.js'
 import { search, type Catalog, type CatalogExercise } from './catalog.js'
 import { protectedResourceUrl, type OAuthConfig } from './oauth.js'
 import { MuscleGroup, Equipment, Routine, type RoutineT } from './schemas.js'
@@ -309,7 +310,7 @@ export async function registerMcp(app: FastifyInstance, store: Store, catalog: C
           result: {
             protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: 'foco', title: 'Foco', version: '1.0.0' },
+            serverInfo: { name: 'foco', title: 'Foco', version: '1.0.0', websiteUrl: 'https://foco.lucianodelapena.com', icons: iconList(cfg.publicUrl) },
             instructions: INSTRUCTIONS,
           },
         }

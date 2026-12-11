@@ -180,6 +180,8 @@ describe('herramientas', () => {
   it('initialize y tools/list', async () => {
     const init = (await rpc(token, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } })).json()
     expect(init.result).toMatchObject({ protocolVersion: '2025-06-18', serverInfo: { name: 'foco' }, capabilities: { tools: {} } })
+    expect(init.result.serverInfo.icons[0]).toMatchObject({ mimeType: 'image/svg+xml' })
+    expect(init.result.serverInfo.icons[0].src).toMatch(/\/favicon\.svg$/)
     const notif = await app.inject({ method: 'POST', url: '/mcp', headers: { authorization: `Bearer ${token}` }, payload: { jsonrpc: '2.0', method: 'notifications/initialized' } })
     expect(notif.statusCode).toBe(202)
     const names = (await rpc(token, 'tools/list')).json().result.tools.map((t: { name: string }) => t.name)
@@ -262,5 +264,18 @@ describe('herramientas', () => {
 
   it('baja wger una sola vez', () => {
     expect(wgerCalls).toBe(2)
+  })
+
+  it('sirve el ícono de Foco en el dominio', async () => {
+    const svg = await app.inject({ method: 'GET', url: '/favicon.svg' })
+    expect(svg.statusCode).toBe(200)
+    expect(svg.headers['content-type']).toContain('image/svg+xml')
+    for (const url of ['/favicon.ico', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png']) {
+      const r = await app.inject({ method: 'GET', url })
+      expect(r.statusCode).toBe(200)
+      expect(r.rawPayload.subarray(1, 4).toString()).toBe('PNG')
+    }
+    const home = await app.inject({ method: 'GET', url: '/' })
+    expect(home.body).toContain('rel="icon"')
   })
 })
