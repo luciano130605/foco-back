@@ -5,6 +5,9 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { checkPassword, hashPassword } from './auth.js'
+import { Catalog } from './catalog.js'
+import { registerMcp } from './mcp.js'
+import { registerOAuth } from './oauth.js'
 import {
   BodyWeight,
   Exercise,
@@ -22,12 +25,19 @@ export interface Config {
   origins: (string | RegExp)[]
   /** Duración del token. La app lo renueva sola mientras se usa. */
   tokenTtl?: string
+  /** Dirección pública de la API, para el conector de Claude (OAuth + MCP). */
+  publicUrl?: string
+  /** Hosts a los que OAuth puede volver (los de Claude). */
+  redirectHosts?: string[]
+  /** Catálogo de ejercicios para el conector (en tests, uno con fetch falso). */
+  catalog?: Catalog
 }
 
 declare module '@fastify/jwt' {
   interface FastifyJWT {
-    payload: { sub: string }
-    user: { sub: string }
+    /** typ: sin typ = token de la app; 'mcp', 'refresh', 'code', 'client' = conector de Claude. */
+    payload: { sub: string; typ?: string; [k: string]: unknown }
+    user: { sub: string; typ?: string; [k: string]: unknown }
   }
 }
 
@@ -55,6 +65,10 @@ export async function buildServer(store: Store, cfg: Config) {
   await app.register(cors, { origin: cfg.origins, methods: ['GET', 'PUT', 'POST', 'DELETE'] })
   await app.register(jwt, { secret: cfg.jwtSecret, sign: { expiresIn: cfg.tokenTtl ?? '60d' } })
   await app.register(rateLimit, { global: false })
+  // El ingreso de OAuth manda formularios comunes.
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
+    done(null, Object.fromEntries(new URLSearchParams(body as string)))
+  })
 
   app.setErrorHandler((err: Error, _req, reply) => {
     if (err instanceof HttpError) return reply.status(err.status).send({ error: err.message })
@@ -70,6 +84,8 @@ export async function buildServer(store: Store, cfg: Config) {
     } catch {
       throw new HttpError(401, 'Sesión vencida. Entrá de nuevo.')
     }
+    // Los tokens del conector de Claude no sirven para la app.
+    if (req.user.typ) throw new HttpError(401, 'Sesión vencida. Entrá de nuevo.')
     const user = await store.userById(req.user.sub)
     if (!user) throw new HttpError(401, 'La cuenta ya no existe.')
     return user
@@ -177,6 +193,13 @@ export async function buildServer(store: Store, cfg: Config) {
     await store.deleteUser(user.id)
     return { ok: true }
   })
+
+  const oauth = {
+    publicUrl: (cfg.publicUrl ?? 'http://localhost:8080').replace(/\/+$/, ''),
+    redirectHosts: cfg.redirectHosts ?? ['claude.ai', 'claude.com'],
+  }
+  await registerOAuth(app, store, oauth)
+  await registerMcp(app, store, cfg.catalog ?? new Catalog(), oauth)
 
   return app
 }

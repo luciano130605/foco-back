@@ -20,3 +20,5 @@ services:
         generateValue: true
       - key: CORS_ORIGINS
         value: https://foco.lucianodelapena.com
+      - key: PUBLIC_URL
+        value: https://api.foco.lucianodelapena.com

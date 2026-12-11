@@ -21,6 +21,8 @@ TEST_MONGODB_URI=mongodb://… npm test   # además prueba contra MongoDB real
 | `MONGODB_URI` | MongoDB Atlas. Usa la base `foco` (o la que diga la URL) y crea los índices al arrancar. Obligatoria en producción. |
 | `JWT_SECRET` | Firma de los tokens. |
 | `CORS_ORIGINS` | Webs que pueden llamar a la API, separadas por coma. |
+| `PUBLIC_URL` | Dirección pública de la API (para el conector de Claude). En producción: `https://api.foco.lucianodelapena.com`. |
+| `OAUTH_REDIRECT_HOSTS` | Opcional. Hosts a los que vuelve el ingreso del conector (por defecto `claude.ai,claude.com`). |
 
 ## Endpoints
 
@@ -37,8 +39,28 @@ TEST_MONGODB_URI=mongodb://… npm test   # además prueba contra MongoDB real
 | PUT | `/me/bodyweight/:date` | Peso del día `{ kg }` |
 | DELETE | `/me` | Borra la cuenta y todo |
 
+| POST | `/mcp` | Conector de Claude (MCP), ver abajo |
+
 Las rutas `/me` piden `Authorization: Bearer <token>`. Login y registro tienen límite de 10
 pedidos por minuto. Las contraseñas se guardan con scrypt y sal propia.
+
+## Conector de Claude (MCP)
+
+`https://api.foco.lucianodelapena.com/mcp` es un servidor MCP (Streamable HTTP, sin sesión) para agregar
+en Claude como conector personalizado. Al conectarlo, Claude abre `/oauth/authorize`, entrás con tu
+cuenta de Foco y listo: el token que recibe sirve solo para `/mcp` (no abre la app) y dura una hora,
+con renovación automática. Nada de esto se guarda en la base: clientes, códigos y tokens son JWT.
+
+Herramientas: `ver_rutina`, `buscar_ejercicios` (catálogo de wger + ejercicios propios),
+`ver_ejercicio`, `guardar_dia`, `quitar_dia` y `ver_entrenos`. Los cambios a la rutina se guardan
+igual que desde la app y aparecen en el celu en la siguiente sincronización.
+
+| Ruta | Para qué |
+| --- | --- |
+| `/.well-known/oauth-protected-resource` · `/.well-known/oauth-authorization-server` | Descubrimiento |
+| `POST /oauth/register` | Registro dinámico del cliente (solo vuelve a claude.ai / claude.com) |
+| `GET/POST /oauth/authorize` | Pantalla de ingreso con email y contraseña de Foco |
+| `POST /oauth/token` | Código (con PKCE S256) o refresh → token |
 
 ## Base
 
